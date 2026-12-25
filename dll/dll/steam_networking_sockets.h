@@ -150,6 +150,9 @@ public ISteamNetworkingSockets
     void Callback(Common_Message *msg);
 
 public:
+    // custom: used by the invite window
+    bool is_connected_to(CSteamID id);
+
     Steam_Networking_Sockets(class Settings *settings, class Networking *network, class SteamCallResults *callback_results, class SteamCallBacks *callbacks, class RunEveryRunCB *run_every_runcb, shared_between_client_server *sbcs);
     ~Steam_Networking_Sockets();
 

@@ -190,6 +190,14 @@ bool Steam_Networking_Sockets::send_packet_new_connection(HSteamNetConnection m_
     return false;
 }
 
+// custom: used by the invite window
+bool Steam_Networking_Sockets::is_connected_to(CSteamID id)
+{
+    return std::any_of(sbcs->connect_sockets.begin(), sbcs->connect_sockets.end(), [&id](const std::pair<const HSteamNetConnection, Connect_Socket> &socket) {
+        return socket.second.status == CONNECT_SOCKET_CONNECTED && socket.second.remote_identity.GetSteamID() == id;
+    });
+}
+
 std::string Steam_Networking_Sockets::get_version() const
 {
     return version;

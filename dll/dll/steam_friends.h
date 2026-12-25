@@ -77,6 +77,7 @@ public ISteamFriends
     // custom: [main::invite_ui]
     bool use_invite_ui();
     void run_invite_ui();
+    bool is_in_our_session(const Friend &f);
 
 
     struct Avatar_Numbers add_friend_avatars(CSteamID id);

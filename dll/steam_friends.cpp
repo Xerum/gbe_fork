@@ -32,11 +32,28 @@ bool Steam_Friends::use_invite_ui()
     return settings->disable_overlay && settings_invite_ui();
 }
 
+// custom: some games leave the steam lobby again once they know where to connect to,
+// so the lobby alone doesn't tell who is in the same session
+bool Steam_Friends::is_in_our_session(const Friend &f)
+{
+    const CSteamID id((uint64)f.id());
+    const CSteamID lobby((uint64)f.lobby_id());
+    if (lobby.IsValid() && (lobby == settings->get_lobby() || lobby == invite_ui_lobby)) return true;
+
+    for (const char *key : { "connect", "steam_player_group" }) {
+        const std::string ours = get_friend_rich_presence_silent(settings->get_local_steam_id(), key);
+        if (ours.size() && ours == get_friend_rich_presence_silent(id, key)) return true;
+    }
+
+    return get_steam_client()->steam_networking_sockets->is_connected_to(id);
+}
+
 // custom: send the state of the friends to the invite window and handle the buttons clicked there
 void Steam_Friends::run_invite_ui()
 {
     if (!use_invite_ui()) return;
-    invite_ui::start(settings->overlay_toggle_keys, std::string(settings->get_language()) == "german");
+    invite_ui::set_profile(settings->get_local_name(), settings->get_language(), settings->get_local_steam_id().ConvertToUint64());
+    invite_ui::start(settings->overlay_toggle_keys);
 
     const std::string my_connect = invite_ui_connect.size()
         ? invite_ui_connect
@@ -80,6 +97,22 @@ void Steam_Friends::run_invite_ui()
         }
         break;
 
+        case invite_ui::Kind::link:
+            invite_ui::open_url(action.connect);
+        break;
+
+        case invite_ui::Kind::save: {
+            // same as the settings of the overlay
+            Steam_Client *client = get_steam_client();
+            save_global_settings(client->local_storage, action.connect.c_str(), action.language.c_str());
+            for (auto *target : { client->settings_client, client->settings_server }) {
+                target->set_local_name(action.connect.c_str());
+                target->set_language(action.language.c_str());
+            }
+            resend_friend_data();
+        }
+        break;
+
         case invite_ui::Kind::accept:
             join_connect = action.connect;
             if (action.lobby_id) join_lobby = CSteamID((uint64)action.lobby_id);
@@ -112,7 +145,7 @@ void Steam_Friends::run_invite_ui()
         invite_ui::Peer peer{};
         peer.id = (uint64)fr.id();
         peer.name = fr.name();
-        peer.together = lobby.IsValid() && (lobby == my_lobby || lobby == settings->get_lobby());
+        peer.together = is_in_our_session(fr);
         peer.can_join = get_friend_rich_presence_silent(id, "connect")[0] || matchmaking->is_lobby_open(lobby);
         peers.push_back(peer);
     }
@@ -940,6 +973,10 @@ void Steam_Friends::ActivateGameOverlayToWebPage( const char *pchURL, EActivateG
 {
     PRINT_DEBUG("TODO %s %u", pchURL, eMode);
     std::lock_guard<std::recursive_mutex> lock(global_mutex);
+    if (use_invite_ui()) { // custom
+        if (pchURL) invite_ui::add_link(pchURL);
+        return;
+    }
     overlay->OpenOverlayWebpage(pchURL);
 }
 
@@ -1633,6 +1670,7 @@ void Steam_Friends::Callback(Common_Message *msg)
             if (msg->friend_().id() != settings->get_local_steam_id().ConvertToUint64()) {
                 friends.push_back(msg->friend_());
                 overlay->FriendConnect(msg->friend_());
+                if (use_invite_ui() && is_appid_compatible(&friends.back())) invite_ui::add_online(msg->friend_().id(), msg->friend_().name()); // custom
                 persona_change((uint64)msg->friend_().id(), k_EPersonaChangeName);
                 GetLargeFriendAvatar((uint64)msg->friend_().id());
             }

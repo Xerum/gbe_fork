@@ -12,16 +12,22 @@
 #endif
 #include <windows.h>
 #include <windowsx.h>
+#include <shellapi.h>
+#include <objbase.h>
 #include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
+#include <cstring>
+#include <cwchar>
 #include <deque>
 #include <mutex>
 #include <thread>
 
 #pragma comment(lib, "user32.lib")
 #pragma comment(lib, "gdi32.lib")
+#pragma comment(lib, "shell32.lib")
+#pragma comment(lib, "ole32.lib")
 
 namespace invite_ui {
 
@@ -31,6 +37,11 @@ using Clock = std::chrono::steady_clock;
 
 constexpr auto REQUEST_LIFETIME = std::chrono::seconds(60);
 constexpr auto INVITED_LIFETIME = std::chrono::seconds(8);
+constexpr auto ONLINE_LIFETIME = std::chrono::seconds(6);
+constexpr auto ONLINE_PAUSE = std::chrono::seconds(60); // don't repeat it when a connection flaps
+constexpr auto COPIED_LIFETIME = std::chrono::seconds(2);
+constexpr int MAX_NAME_LENGTH = 32;
+constexpr int SETTINGS_HEIGHT = 336;
 constexpr int MAX_VISIBLE_PEERS = 6;
 constexpr BYTE DIM_ALPHA = 150;
 
@@ -46,7 +57,45 @@ constexpr COLORREF COL_DONE = RGB(52, 92, 74);
 constexpr COLORREF COL_TEXT = RGB(238, 240, 247);
 constexpr COLORREF COL_MUTED = RGB(156, 163, 184);
 
+const char *const LANGUAGES[] = {
+    "english",
+    "arabic",
+    "bulgarian",
+    "schinese",
+    "tchinese",
+    "czech",
+    "danish",
+    "dutch",
+    "finnish",
+    "french",
+    "german",
+    "greek",
+    "hungarian",
+    "italian",
+    "japanese",
+    "koreana",
+    "norwegian",
+    "polish",
+    "portuguese",
+    "brazilian",
+    "romanian",
+    "russian",
+    "spanish",
+    "latam",
+    "swedish",
+    "thai",
+    "turkish",
+    "ukrainian",
+    "vietnamese",
+    "croatian",
+    "indonesian",
+};
+constexpr int LANGUAGE_COUNT = (int)(sizeof(LANGUAGES) / sizeof(LANGUAGES[0]));
+
+enum class Card { invite, online, link };
+
 struct Request {
+    Card card = Card::invite;
     uint64_t friend_id = 0;
     std::string name{};
     uint64_t lobby_id = 0;
@@ -60,16 +109,18 @@ std::vector<Peer> g_peers{};
 std::vector<Request> g_requests{};
 std::deque<Action> g_actions{};
 Support g_support = Support::none;
+std::string g_name{};
+std::string g_language{};
+uint64_t g_steam_id = 0;
+std::vector<std::pair<uint64_t, Clock::time_point>> g_online_shown{};
 bool g_open_wanted = false;
 bool g_panel_open = false;
 
 // set once before the thread starts
 bool g_started = false;
-bool g_german = false;
 std::vector<int> g_keys{};
-std::wstring g_keys_text{};
 
-enum class Hit { none, close, invite, join, accept, decline };
+enum class Hit { none, close, invite, join, accept, decline, invite_all, settings, language_prev, language_next, copy_id, save };
 
 struct Button {
     RECT rc{};
@@ -80,9 +131,16 @@ struct Button {
 // only used by the window thread
 struct Window {
     HWND wnd = nullptr;
+    HWND edit = nullptr;   // name in the settings
     HWND dim = nullptr;    // darkens the game while the panel is open
     HWND game = nullptr;
     bool had_focus = false;
+    bool settings = false; // the panel shows the settings
+    bool german = false;
+    int language = 0;      // selected in the settings
+    Clock::time_point copied_until{};
+    HBRUSH edit_brush = nullptr;
+    std::wstring clock{};
     bool panel = false;    // opened by the user, otherwise only incoming invites are shown
     bool visible = false;
     int dpi = 96;
@@ -104,7 +162,7 @@ Window g_win{};
 
 const wchar_t *tr(const wchar_t *german, const wchar_t *english)
 {
-    return g_german ? german : english;
+    return g_win.german ? german : english;
 }
 
 int px(int value)
@@ -121,13 +179,60 @@ std::wstring to_wide(const std::string &str)
     return out;
 }
 
-void push_action(Kind kind, uint64_t friend_id = 0, uint64_t lobby_id = 0, const std::string &connect = {})
+std::string to_utf8(const std::wstring &str)
+{
+    if (str.empty()) return {};
+    int len = WideCharToMultiByte(CP_UTF8, 0, str.c_str(), (int)str.size(), nullptr, 0, nullptr, nullptr);
+    std::string out((size_t)len, '\0');
+    WideCharToMultiByte(CP_UTF8, 0, str.c_str(), (int)str.size(), &out[0], len, nullptr, nullptr);
+    return out;
+}
+
+std::wstring key_text(int key)
+{
+    switch (key) {
+    case VK_SHIFT: return tr(L"Umschalt", L"Shift");
+    case VK_CONTROL: return tr(L"Strg", L"Ctrl");
+    case VK_MENU: return L"Alt";
+    case VK_TAB: return L"Tab";
+    }
+    return L"F" + std::to_wstring(key - VK_F1 + 1);
+}
+
+std::wstring keys_text()
+{
+    std::wstring out{};
+    for (int key : g_keys) {
+        if (!out.empty()) out += L"+";
+        out += key_text(key);
+    }
+    return out;
+}
+
+// time since the game was started and the time of day
+std::wstring clock_text()
+{
+    FILETIME created{}, unused{}, now{};
+    GetProcessTimes(GetCurrentProcess(), &created, &unused, &unused, &unused);
+    GetSystemTimeAsFileTime(&now);
+    auto ticks = [](const FILETIME &time) { return ((uint64_t)time.dwHighDateTime << 32) | time.dwLowDateTime; };
+    const uint64_t minutes = ticks(now) > ticks(created) ? (ticks(now) - ticks(created)) / 600000000ull : 0;
+    SYSTEMTIME local{};
+    GetLocalTime(&local);
+    wchar_t text[96]{};
+    swprintf(text, sizeof(text) / sizeof(text[0]), L"%ls %u:%02u h  \u00b7  %02u:%02u", tr(L"Gespielt", L"Played"),
+        (unsigned)(minutes / 60), (unsigned)(minutes % 60), (unsigned)local.wHour, (unsigned)local.wMinute);
+    return text;
+}
+
+void push_action(Kind kind, uint64_t friend_id = 0, uint64_t lobby_id = 0, const std::string &connect = {}, const std::string &language = {})
 {
     Action action{};
     action.kind = kind;
     action.friend_id = friend_id;
     action.lobby_id = lobby_id;
     action.connect = connect;
+    action.language = language;
     std::lock_guard<std::mutex> lock(g_mutex);
     g_actions.push_back(action);
 }
@@ -240,11 +345,64 @@ int visible_peers()
     return std::min(MAX_VISIBLE_PEERS, (int)g_win.peers.size());
 }
 
+int invitable_peers()
+{
+    if (g_win.support != Support::ready) return 0;
+    return (int)std::count_if(g_win.peers.begin(), g_win.peers.end(), [](const Peer &peer) { return !peer.together; });
+}
+
+int card_height(const Request &request)
+{
+    return px(request.card == Card::online ? 68 : 112);
+}
+
 int content_height()
 {
-    int height = px(48) + px(12) + (int)g_win.requests.size() * px(112);
+    if (g_win.panel && g_win.settings) return px(SETTINGS_HEIGHT);
+    int height = px(48) + px(12);
+    for (const auto &request : g_win.requests) height += card_height(request);
+    if (g_win.panel && invitable_peers() > 1) height += px(42);
     if (g_win.panel) height += (g_win.peers.empty() ? px(68) : visible_peers() * px(68)) + px(8);
     return height + px(26);
+}
+
+RECT name_field()
+{
+    return { px(12), px(80), g_win.width - px(12), px(116) };
+}
+
+void draw_settings(Canvas &canvas)
+{
+    const int left = px(12), right = canvas.width - px(12);
+    auto label = [&](int top, const wchar_t *text) {
+        canvas.text(text, { left + px(2), px(top), right, px(top + 18) }, g_win.font_small, COL_MUTED, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    };
+    label(60, tr(L"Name", L"Name"));
+    canvas.round_rect(name_field(), (float)px(7), COL_CARD); // the edit control is on top of it
+
+    label(126, tr(L"Sprache der Spiele", L"Language of the games"));
+    canvas.round_rect({ left, px(146), right, px(182) }, (float)px(7), COL_CARD);
+    draw_button(canvas, { left + px(3), px(149), left + px(39), px(179) }, L"\u2039", Hit::language_prev, 0, false);
+    draw_button(canvas, { right - px(39), px(149), right - px(3), px(179) }, L"\u203a", Hit::language_next, 0, false);
+    canvas.text(to_wide(LANGUAGES[g_win.language]), { left + px(42), px(146), right - px(42), px(182) },
+        g_win.font_name, COL_TEXT, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+
+    uint64_t steam_id = 0;
+    {
+        std::lock_guard<std::mutex> lock(g_mutex);
+        steam_id = g_steam_id;
+    }
+    label(192, tr(L"Steam-ID", L"Steam ID"));
+    canvas.round_rect({ left, px(212), right, px(248) }, (float)px(7), COL_CARD);
+    canvas.text(std::to_wstring(steam_id), { left + px(12), px(212), right - px(110), px(248) },
+        g_win.font_name, COL_TEXT, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    const bool copied = g_win.copied_until > Clock::now();
+    draw_button(canvas, { right - px(99), px(215), right - px(3), px(245) },
+        copied ? tr(L"Kopiert", L"Copied") : tr(L"Kopieren", L"Copy"), Hit::copy_id, 0, false, !copied);
+
+    draw_button(canvas, { left, px(262), right, px(298) }, tr(L"Speichern", L"Save"), Hit::save, 0, true);
+    canvas.text(tr(L"Gilt f\u00fcr alle Spiele, die Sprache erst nach einem Neustart", L"Used by all games, the language after a restart"),
+        { left, canvas.height - px(30), right, canvas.height - px(8) }, g_win.font_small, COL_MUTED, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
 }
 
 void draw(Canvas &canvas)
@@ -256,25 +414,58 @@ void draw(Canvas &canvas)
     canvas.round_rect({ 0, 0, width, canvas.height }, 0.0f, COL_BACK);
     canvas.round_rect({ 0, 0, width, px(48) }, 0.0f, COL_HEAD);
     canvas.round_rect({ 0, px(46), width, px(48) }, 0.0f, COL_ACCENT);
-    canvas.text(g_win.panel ? tr(L"Mitspieler", L"Players") : tr(L"Einladung", L"Invitation"),
-        { px(16), 0, width - px(56), px(46) }, g_win.font_title, COL_TEXT, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    const wchar_t *title = tr(L"Mitspieler", L"Players");
+    if (g_win.panel && g_win.settings) title = tr(L"Einstellungen", L"Settings");
+    else if (!g_win.panel && !g_win.requests.empty()) {
+        if (g_win.requests[0].card == Card::invite) title = tr(L"Einladung", L"Invitation");
+        if (g_win.requests[0].card == Card::link) title = tr(L"Webseite", L"Web page");
+    }
+    canvas.text(title, { px(16), 0, width - px(g_win.panel ? 250 : 16), px(46) }, g_win.font_title, COL_TEXT, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
     if (g_win.panel) {
         RECT rc{ width - px(42), px(9), width - px(12), px(38) };
         if (g_win.hot == Hit::close) canvas.round_rect(rc, (float)px(7), COL_BUTTON_HOT);
         canvas.text(L"\u2715", rc, g_win.font_name, COL_TEXT, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
         g_win.buttons.push_back({ rc, Hit::close, 0 });
+
+        rc = { width - px(78), px(9), width - px(48), px(38) };
+        if (g_win.hot == Hit::settings) canvas.round_rect(rc, (float)px(7), COL_BUTTON_HOT);
+        canvas.text(g_win.settings ? L"\u2190" : L"\u2699", rc, g_win.font_title, COL_TEXT, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        g_win.buttons.push_back({ rc, Hit::settings, 0 });
+
+        canvas.text(g_win.clock, { width - px(250), 0, width - px(88), px(46) }, g_win.font_small, COL_MUTED,
+            DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+        if (g_win.settings) {
+            draw_settings(canvas);
+            return;
+        }
     }
 
     int top = px(48) + px(12);
-    for (size_t i = 0; i < g_win.requests.size(); ++i, top += px(112)) {
+    for (size_t i = 0; i < g_win.requests.size(); top += card_height(g_win.requests[i]), ++i) {
         const auto &request = g_win.requests[i];
+        if (request.card == Card::online) {
+            RECT card{ pad, top, width - pad, top + px(60) };
+            canvas.round_rect(card, (float)px(10), COL_CARD);
+            draw_person(canvas, card, request.friend_id, to_wide(request.name),
+                tr(L"spielt jetzt auch", L"is playing now too"), card.right - px(12));
+            continue;
+        }
+        const bool link = request.card == Card::link;
         RECT card{ pad, top, width - pad, top + px(104) };
         canvas.round_rect(card, (float)px(10), COL_CARD_REQUEST);
-        draw_person(canvas, card, request.friend_id, to_wide(request.name),
-            tr(L"l\u00e4dt dich zum Mitspielen ein", L"invites you to play"), card.right - px(12));
+        if (link) {
+            canvas.text(tr(L"Das Spiel m\u00f6chte eine Webseite \u00f6ffnen", L"The game wants to open a web page"),
+                { card.left + px(14), card.top + px(10), card.right - px(12), card.top + px(31) },
+                g_win.font_name, COL_TEXT, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+            canvas.text(to_wide(request.connect), { card.left + px(14), card.top + px(31), card.right - px(12), card.top + px(50) },
+                g_win.font_small, COL_MUTED, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        } else {
+            draw_person(canvas, card, request.friend_id, to_wide(request.name),
+                tr(L"l\u00e4dt dich zum Mitspielen ein", L"invites you to play"), card.right - px(12));
+        }
         const int mid = (card.left + card.right) / 2, button_top = card.top + px(60);
         draw_button(canvas, { card.left + px(12), button_top, mid - px(4), button_top + px(32) },
-            tr(L"Beitreten", L"Join"), Hit::accept, i, true);
+            link ? tr(L"Im Browser \u00f6ffnen", L"Open in browser") : tr(L"Beitreten", L"Join"), Hit::accept, i, true);
         draw_button(canvas, { mid + px(4), button_top, card.right - px(12), button_top + px(32) },
             tr(L"Ablehnen", L"Decline"), Hit::decline, i, false);
     }
@@ -308,8 +499,15 @@ void draw(Canvas &canvas)
         }
     }
 
-    std::wstring hint = g_keys_text + (g_win.panel ? tr(L" schlie\u00dft das Fenster", L" closes this window")
-                                                   : tr(L" gibt die Maus frei", L" releases the mouse"));
+    if (g_win.panel && invitable_peers() > 1) {
+        const bool done = std::all_of(g_win.peers.begin(), g_win.peers.end(),
+            [](const Peer &peer) { return peer.together || recently_invited(peer.id); });
+        draw_button(canvas, { pad, top, width - pad, top + px(34) },
+            done ? tr(L"Alle eingeladen", L"Everyone invited") : tr(L"Alle einladen", L"Invite everyone"), Hit::invite_all, 0, true, !done);
+    }
+
+    std::wstring hint = keys_text() + (g_win.panel ? tr(L" schlie\u00dft das Fenster", L" closes this window")
+                                                   : tr(L" \u00f6ffnet die Mitspielerliste", L" opens the player list"));
     if (g_win.panel && !g_win.peers.empty()) {
         switch (g_win.support) {
         case Support::none:
@@ -422,9 +620,88 @@ void layout(bool reposition)
     SetWindowPos(g_win.wnd, HWND_TOPMOST, x, y, width, height, flags);
 }
 
+// place the edit control or hide it
+void place_edit()
+{
+    if (!g_win.edit) return;
+    if (!(g_win.panel && g_win.settings)) {
+        if (GetFocus() == g_win.edit) SetFocus(g_win.wnd);
+        ShowWindow(g_win.edit, SW_HIDE);
+        return;
+    }
+    ensure_fonts();
+    SendMessageW(g_win.edit, WM_SETFONT, reinterpret_cast<WPARAM>(g_win.font_name), TRUE);
+    const RECT rc = name_field();
+    SetWindowPos(g_win.edit, nullptr, rc.left + px(12), rc.top + px(8), rc.right - rc.left - px(24), rc.bottom - rc.top - px(14),
+        SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+}
+
+void set_settings(bool open)
+{
+    if (open) {
+        std::string name{}, language{};
+        {
+            std::lock_guard<std::mutex> lock(g_mutex);
+            name = g_name;
+            language = g_language;
+        }
+        g_win.language = 0;
+        for (int i = 0; i < LANGUAGE_COUNT; ++i) {
+            if (language == LANGUAGES[i]) g_win.language = i;
+        }
+        SetWindowTextW(g_win.edit, to_wide(name).c_str());
+    }
+    g_win.settings = open;
+    layout(false);
+    place_edit();
+}
+
+void copy_id()
+{
+    std::wstring text{};
+    {
+        std::lock_guard<std::mutex> lock(g_mutex);
+        text = std::to_wstring(g_steam_id);
+    }
+    const size_t bytes = (text.size() + 1) * sizeof(wchar_t);
+    HGLOBAL memory = GlobalAlloc(GMEM_MOVEABLE, bytes);
+    if (!memory) return;
+    if (void *target = GlobalLock(memory)) {
+        std::copy_n(text.c_str(), text.size() + 1, static_cast<wchar_t *>(target));
+        GlobalUnlock(memory);
+        if (OpenClipboard(g_win.wnd)) {
+            EmptyClipboard();
+            if (SetClipboardData(CF_UNICODETEXT, memory)) {
+                memory = nullptr; // belongs to the clipboard now
+                g_win.copied_until = Clock::now() + COPIED_LIFETIME;
+            }
+            CloseClipboard();
+        }
+    }
+    if (memory) GlobalFree(memory);
+}
+
+void save_profile()
+{
+    wchar_t text[MAX_NAME_LENGTH + 1]{};
+    GetWindowTextW(g_win.edit, text, MAX_NAME_LENGTH + 1);
+    std::wstring name = text;
+    const size_t first = name.find_first_not_of(L" \t");
+    if (first == std::wstring::npos) { // an empty name is not allowed
+        SetFocus(g_win.edit);
+        return;
+    }
+    name = name.substr(first, name.find_last_not_of(L" \t") - first + 1);
+    push_action(Kind::save, 0, 0, to_utf8(name), LANGUAGES[g_win.language]);
+    set_settings(false);
+}
+
 void show(bool panel)
 {
     g_win.panel = panel;
+    g_win.settings = false;
+    g_win.clock = clock_text();
+    place_edit();
     if (panel) g_win.scroll = 0;
     g_win.had_focus = false;
     layout(true);
@@ -445,6 +722,8 @@ void hide()
 {
     const bool give_back = g_win.panel && GetForegroundWindow() == g_win.wnd;
     g_win.panel = false;
+    g_win.settings = false;
+    place_edit();
     g_win.visible = false;
     g_win.hot = Hit::none;
     if (give_back && g_win.game && IsWindow(g_win.game)) SetForegroundWindow(g_win.game);
@@ -458,6 +737,9 @@ void set_panel(bool open)
         std::lock_guard<std::mutex> lock(g_mutex);
         if (g_panel_open == open) return;
         g_panel_open = open;
+        // the player list has them too
+        if (open) g_requests.erase(std::remove_if(g_requests.begin(), g_requests.end(),
+            [](const Request &item) { return item.card == Card::online; }), g_requests.end());
     }
     push_action(open ? Kind::opened : Kind::closed);
     if (open) {
@@ -471,7 +753,7 @@ void remove_request(const Request &request)
 {
     std::lock_guard<std::mutex> lock(g_mutex);
     g_requests.erase(std::remove_if(g_requests.begin(), g_requests.end(), [&request](const Request &item) {
-        return item.friend_id == request.friend_id && item.lobby_id == request.lobby_id && item.connect == request.connect;
+        return item.card == request.card && item.friend_id == request.friend_id && item.lobby_id == request.lobby_id && item.connect == request.connect;
     }), g_requests.end());
 }
 
@@ -488,6 +770,28 @@ void click(Hit hit, size_t index)
             g_win.invited.emplace_back(id, Clock::now() + INVITED_LIFETIME);
         }
         break;
+    case Hit::invite_all:
+        for (const auto &peer : g_win.peers) {
+            if (peer.together || recently_invited(peer.id)) continue;
+            push_action(Kind::invite, peer.id);
+            g_win.invited.emplace_back(peer.id, Clock::now() + INVITED_LIFETIME);
+        }
+        break;
+    case Hit::settings:
+        set_settings(!g_win.settings);
+        break;
+    case Hit::language_prev:
+        g_win.language = (g_win.language + LANGUAGE_COUNT - 1) % LANGUAGE_COUNT;
+        break;
+    case Hit::language_next:
+        g_win.language = (g_win.language + 1) % LANGUAGE_COUNT;
+        break;
+    case Hit::copy_id:
+        copy_id();
+        break;
+    case Hit::save:
+        save_profile();
+        break;
     case Hit::join:
         if (index < g_win.peers.size()) {
             push_action(Kind::join, g_win.peers[index].id);
@@ -500,7 +804,7 @@ void click(Hit hit, size_t index)
             const Request request = g_win.requests[index];
             remove_request(request);
             if (hit == Hit::accept) {
-                push_action(Kind::accept, request.friend_id, request.lobby_id, request.connect);
+                push_action(request.card == Card::link ? Kind::link : Kind::accept, request.friend_id, request.lobby_id, request.connect);
                 set_panel(false);
             }
         }
@@ -541,6 +845,10 @@ LRESULT CALLBACK wnd_proc(HWND wnd, UINT msg, WPARAM wparam, LPARAM lparam)
     }
     case WM_ERASEBKGND:
         return 1;
+    case WM_CTLCOLOREDIT:
+        SetTextColor(reinterpret_cast<HDC>(wparam), COL_TEXT);
+        SetBkColor(reinterpret_cast<HDC>(wparam), COL_CARD);
+        return reinterpret_cast<LRESULT>(g_win.edit_brush);
     case WM_PAINT: {
         PAINTSTRUCT ps{};
         HDC dc = BeginPaint(wnd, &ps);
@@ -576,6 +884,7 @@ LRESULT CALLBACK wnd_proc(HWND wnd, UINT msg, WPARAM wparam, LPARAM lparam)
         return 0;
     }
     case WM_MOUSEWHEEL:
+        if (g_win.settings) return 0;
         g_win.scroll += GET_WHEEL_DELTA_WPARAM(wparam) > 0 ? -1 : 1;
         layout(false);
         InvalidateRect(wnd, nullptr, FALSE);
@@ -621,7 +930,7 @@ void refresh()
 
         changed = g_requests.size() != g_win.requests.size() || g_peers.size() != g_win.peers.size() || g_support != g_win.support;
         for (size_t i = 0; !changed && i < g_requests.size(); ++i) {
-            changed = g_requests[i].friend_id != g_win.requests[i].friend_id || g_requests[i].lobby_id != g_win.requests[i].lobby_id
+            changed = g_requests[i].card != g_win.requests[i].card || g_requests[i].friend_id != g_win.requests[i].friend_id || g_requests[i].lobby_id != g_win.requests[i].lobby_id
                 || g_requests[i].connect != g_win.requests[i].connect;
         }
         for (size_t i = 0; !changed && i < g_peers.size(); ++i) {
@@ -633,6 +942,10 @@ void refresh()
             g_win.peers = g_peers;
             g_win.support = g_support;
         }
+        const bool german = g_language == "german";
+        changed |= german != g_win.german;
+        g_win.german = german;
+
         open_wanted = g_open_wanted;
         g_open_wanted = false;
 
@@ -640,6 +953,18 @@ void refresh()
         g_win.invited.erase(std::remove_if(g_win.invited.begin(), g_win.invited.end(),
             [now](const std::pair<uint64_t, Clock::time_point> &item) { return item.second <= now; }), g_win.invited.end());
         changed |= before != g_win.invited.size();
+    }
+
+    if (g_win.copied_until != Clock::time_point{} && g_win.copied_until <= Clock::now()) {
+        g_win.copied_until = {};
+        changed = true;
+    }
+    if (g_win.panel) {
+        std::wstring clock = clock_text();
+        if (clock != g_win.clock) {
+            g_win.clock = std::move(clock);
+            changed = true;
+        }
     }
 
     if (open_wanted) set_panel(true);
@@ -679,9 +1004,12 @@ void run()
     wc.hInstance = self;
     wc.lpszClassName = L"GseInviteUi";
     RegisterClassExW(&wc);
-    g_win.wnd = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW, wc.lpszClassName, L"GSE", WS_POPUP,
+    g_win.wnd = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW, wc.lpszClassName, L"GSE", WS_POPUP | WS_CLIPCHILDREN,
         0, 0, 10, 10, nullptr, nullptr, self, nullptr);
     if (!g_win.wnd) return;
+    g_win.edit_brush = CreateSolidBrush(COL_CARD);
+    g_win.edit = CreateWindowExW(0, L"EDIT", L"", WS_CHILD | ES_AUTOHSCROLL, 0, 0, 10, 10, g_win.wnd, nullptr, self, nullptr);
+    SendMessageW(g_win.edit, EM_SETLIMITTEXT, MAX_NAME_LENGTH, 0);
 
     WNDCLASSEXW dim_class{};
     dim_class.cbSize = sizeof(dim_class);
@@ -709,6 +1037,14 @@ void run()
         MSG msg{};
         while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
             if (msg.message == WM_QUIT) return;
+            if (msg.hwnd == g_win.edit && msg.message == WM_KEYDOWN && (msg.wParam == VK_ESCAPE || msg.wParam == VK_RETURN)) {
+                if (msg.wParam == VK_ESCAPE) set_settings(false);
+                else save_profile();
+                InvalidateRect(g_win.wnd, nullptr, FALSE);
+                continue;
+            }
+            // the edit control would beep
+            if (msg.hwnd == g_win.edit && msg.message == WM_CHAR && (msg.wParam == VK_ESCAPE || msg.wParam == VK_RETURN || msg.wParam == VK_TAB)) continue;
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
@@ -725,6 +1061,29 @@ void run()
     }
 }
 
+// g_mutex must be locked
+void add_card(const Request &request)
+{
+    g_requests.erase(std::remove_if(g_requests.begin(), g_requests.end(), [&request](const Request &item) {
+        return item.friend_id == request.friend_id && (item.card == request.card || item.card == Card::online);
+    }), g_requests.end());
+    if (g_requests.size() >= 3) {
+        // drop a note rather than an invite
+        auto oldest = std::find_if(g_requests.begin(), g_requests.end(), [](const Request &item) { return item.card == Card::online; });
+        if (oldest == g_requests.end() && request.card == Card::online) return;
+        g_requests.erase(oldest == g_requests.end() ? g_requests.begin() : oldest);
+    }
+    g_requests.push_back(request);
+}
+
+bool is_web_url(const std::string &url)
+{
+    auto starts_with = [&url](const char *prefix, size_t length) {
+        return url.size() > length && _strnicmp(url.c_str(), prefix, length) == 0;
+    };
+    return starts_with("https://", 8) || starts_with("http://", 7);
+}
+
 int key_code(const std::string &name)
 {
     if (name == "shift") return VK_SHIFT;
@@ -738,24 +1097,12 @@ int key_code(const std::string &name)
     return 0;
 }
 
-std::wstring key_text(int key)
-{
-    switch (key) {
-    case VK_SHIFT: return tr(L"Umschalt", L"Shift");
-    case VK_CONTROL: return tr(L"Strg", L"Ctrl");
-    case VK_MENU: return L"Alt";
-    case VK_TAB: return L"Tab";
-    }
-    return L"F" + std::to_wstring(key - VK_F1 + 1);
 }
 
-}
-
-void start(const std::vector<std::string> &keys, bool german)
+void start(const std::vector<std::string> &keys)
 {
     if (g_started) return;
     g_started = true;
-    g_german = german;
     for (const auto &name : keys) {
         const int key = key_code(name);
         if (!key) { // same as the overlay: one unknown key = use the default
@@ -765,10 +1112,6 @@ void start(const std::vector<std::string> &keys, bool german)
         if (std::find(g_keys.begin(), g_keys.end(), key) == g_keys.end()) g_keys.push_back(key);
     }
     if (g_keys.empty()) g_keys = { VK_SHIFT, VK_TAB };
-    for (int key : g_keys) {
-        if (!g_keys_text.empty()) g_keys_text += L"+";
-        g_keys_text += key_text(key);
-    }
     std::thread(run).detach();
 }
 
@@ -782,10 +1125,48 @@ void add_request(uint64_t friend_id, const std::string &name, uint64_t lobby_id,
 {
     std::lock_guard<std::mutex> lock(g_mutex);
     // a new invite replaces the older one of the same player
-    g_requests.erase(std::remove_if(g_requests.begin(), g_requests.end(),
-        [friend_id](const Request &item) { return item.friend_id == friend_id; }), g_requests.end());
-    if (g_requests.size() >= 3) g_requests.erase(g_requests.begin());
-    g_requests.push_back({ friend_id, name, lobby_id, connect, Clock::now() + REQUEST_LIFETIME });
+    add_card({ Card::invite, friend_id, name, lobby_id, connect, Clock::now() + REQUEST_LIFETIME });
+}
+
+void add_online(uint64_t friend_id, const std::string &name)
+{
+    const auto now = Clock::now();
+    std::lock_guard<std::mutex> lock(g_mutex);
+    for (auto &entry : g_online_shown) {
+        if (entry.first != friend_id) continue;
+        if (now - entry.second < ONLINE_PAUSE) return;
+        entry.second = now;
+        if (!g_panel_open) add_card({ Card::online, friend_id, name, 0, {}, now + ONLINE_LIFETIME });
+        return;
+    }
+    g_online_shown.emplace_back(friend_id, now);
+    if (!g_panel_open) add_card({ Card::online, friend_id, name, 0, {}, now + ONLINE_LIFETIME });
+}
+
+void add_link(const std::string &url)
+{
+    if (!is_web_url(url)) return;
+    std::lock_guard<std::mutex> lock(g_mutex);
+    add_card({ Card::link, 0, {}, 0, url, Clock::now() + REQUEST_LIFETIME });
+}
+
+void open_url(const std::string &url)
+{
+    if (!is_web_url(url)) return;
+    // the shell may need a while, don't block the game
+    std::thread([url] {
+        const HRESULT com = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+        ShellExecuteW(nullptr, L"open", to_wide(url).c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+        if (SUCCEEDED(com)) CoUninitialize();
+    }).detach();
+}
+
+void set_profile(const std::string &name, const std::string &language, uint64_t steam_id)
+{
+    std::lock_guard<std::mutex> lock(g_mutex);
+    g_name = name;
+    g_language = language;
+    g_steam_id = steam_id;
 }
 
 bool is_open()
@@ -815,7 +1196,11 @@ bool poll(Action &out)
 #else // _WIN32
 
 namespace invite_ui {
-void start(const std::vector<std::string> &, bool) {}
+void start(const std::vector<std::string> &) {}
+void add_online(uint64_t, const std::string &) {}
+void add_link(const std::string &) {}
+void open_url(const std::string &) {}
+void set_profile(const std::string &, const std::string &, uint64_t) {}
 void open_panel() {}
 void add_request(uint64_t, const std::string &, uint64_t, const std::string &) {}
 bool is_open() { return false; }
