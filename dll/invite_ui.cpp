@@ -59,7 +59,7 @@ std::mutex g_mutex{};
 std::vector<Peer> g_peers{};
 std::vector<Request> g_requests{};
 std::deque<Action> g_actions{};
-bool g_can_invite = false;
+Support g_support = Support::none;
 bool g_open_wanted = false;
 bool g_panel_open = false;
 
@@ -96,7 +96,7 @@ struct Window {
     // snapshot of the shared data, this is what is on the screen
     std::vector<Peer> peers{};
     std::vector<Request> requests{};
-    bool can_invite = false;
+    Support support = Support::none;
     std::vector<std::pair<uint64_t, Clock::time_point>> invited{};
 };
 
@@ -251,6 +251,7 @@ void draw(Canvas &canvas)
 {
     g_win.buttons.clear();
     const int width = canvas.width, pad = px(12);
+    const bool can_invite = g_win.support == Support::ready;
 
     canvas.round_rect({ 0, 0, width, canvas.height }, 0.0f, COL_BACK);
     canvas.round_rect({ 0, 0, width, px(48) }, 0.0f, COL_HEAD);
@@ -291,7 +292,7 @@ void draw(Canvas &canvas)
             canvas.round_rect(card, (float)px(10), COL_CARD);
             int right = card.right - px(12);
             const int button_top = card.top + px(14), button_width = px(88);
-            if (g_win.can_invite && !peer.together) {
+            if (can_invite && !peer.together) {
                 const bool done = recently_invited(peer.id);
                 draw_button(canvas, { right - button_width, button_top, right, button_top + px(32) },
                     done ? tr(L"Eingeladen", L"Invited") : tr(L"Einladen", L"Invite"), Hit::invite, i, true, !done);
@@ -299,7 +300,7 @@ void draw(Canvas &canvas)
             }
             if (peer.can_join && !peer.together) {
                 draw_button(canvas, { right - button_width, button_top, right, button_top + px(32) },
-                    tr(L"Beitreten", L"Join"), Hit::join, i, !g_win.can_invite);
+                    tr(L"Beitreten", L"Join"), Hit::join, i, !can_invite);
                 right -= button_width + px(8);
             }
             draw_person(canvas, card, peer.id, to_wide(peer.name),
@@ -309,8 +310,20 @@ void draw(Canvas &canvas)
 
     std::wstring hint = g_keys_text + (g_win.panel ? tr(L" schlie\u00dft das Fenster", L" closes this window")
                                                    : tr(L" gibt die Maus frei", L" releases the mouse"));
-    if (g_win.panel && !g_win.can_invite && !g_win.peers.empty()) {
-        hint = tr(L"Zum Einladen erst eine Runde er\u00f6ffnen", L"Host a session to invite players");
+    if (g_win.panel && !g_win.peers.empty()) {
+        switch (g_win.support) {
+        case Support::none:
+            hint = tr(L"Einladen geht, sobald das Spiel eine Runde daf\u00fcr anbietet", L"Inviting works once the game offers a session for it");
+            break;
+        case Support::full:
+            hint = tr(L"Deine Runde ist voll", L"Your session is full");
+            break;
+        case Support::locked:
+            hint = tr(L"Das Spiel l\u00e4sst gerade niemanden in deine Runde", L"The game doesn't let anyone join your session right now");
+            break;
+        case Support::ready:
+            break;
+        }
     }
     canvas.text(hint, { pad, canvas.height - px(28), width - pad, canvas.height - px(6) },
         g_win.font_small, COL_MUTED, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
@@ -606,7 +619,7 @@ void refresh()
         g_requests.erase(std::remove_if(g_requests.begin(), g_requests.end(),
             [now](const Request &item) { return item.expires < now; }), g_requests.end());
 
-        changed = g_requests.size() != g_win.requests.size() || g_peers.size() != g_win.peers.size() || g_can_invite != g_win.can_invite;
+        changed = g_requests.size() != g_win.requests.size() || g_peers.size() != g_win.peers.size() || g_support != g_win.support;
         for (size_t i = 0; !changed && i < g_requests.size(); ++i) {
             changed = g_requests[i].friend_id != g_win.requests[i].friend_id || g_requests[i].lobby_id != g_win.requests[i].lobby_id
                 || g_requests[i].connect != g_win.requests[i].connect;
@@ -618,7 +631,7 @@ void refresh()
         if (changed) {
             g_win.requests = g_requests;
             g_win.peers = g_peers;
-            g_win.can_invite = g_can_invite;
+            g_win.support = g_support;
         }
         open_wanted = g_open_wanted;
         g_open_wanted = false;
@@ -781,11 +794,11 @@ bool is_open()
     return g_panel_open || g_open_wanted;
 }
 
-void update(const std::vector<Peer> &peers, bool can_invite)
+void update(const std::vector<Peer> &peers, Support support)
 {
     std::lock_guard<std::mutex> lock(g_mutex);
     g_peers = peers;
-    g_can_invite = can_invite;
+    g_support = support;
 }
 
 bool poll(Action &out)
@@ -806,7 +819,7 @@ void start(const std::vector<std::string> &, bool) {}
 void open_panel() {}
 void add_request(uint64_t, const std::string &, uint64_t, const std::string &) {}
 bool is_open() { return false; }
-void update(const std::vector<Peer> &, bool) {}
+void update(const std::vector<Peer> &, Support) {}
 bool poll(Action &) { return false; }
 }
 

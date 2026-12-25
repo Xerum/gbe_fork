@@ -15,6 +15,14 @@ struct Peer {
     bool together = false; // already in our session
 };
 
+// what the game offers right now
+enum class Support {
+    none,   // no lobby and no connect string, the game may not support invites at all
+    ready,
+    full,   // the lobby has no free slot
+    locked, // the game doesn't let anyone join the lobby
+};
+
 enum class Kind {
     invite,  // invite friend_id to whatever we currently play
     join,    // join friend_id without having an invite
@@ -41,7 +49,7 @@ void add_request(uint64_t friend_id, const std::string &name, uint64_t lobby_id,
 
 // Call these from the callbacks loop
 bool is_open();
-void update(const std::vector<Peer> &peers, bool can_invite);
+void update(const std::vector<Peer> &peers, Support support);
 bool poll(Action &out);
 
 }

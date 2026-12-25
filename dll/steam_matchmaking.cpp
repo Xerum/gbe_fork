@@ -59,8 +59,20 @@ Lobby* Steam_Matchmaking::get_lobby(CSteamID id)
 bool Steam_Matchmaking::is_lobby_open(CSteamID id)
 {
     Lobby *lobby = get_lobby(id);
-    return lobby && !lobby->deleted() && lobby->joinable()
+    return lobby && !lobby->deleted() && lobby->joinable() && !is_lobby_full(id)
         && (lobby->type() == k_ELobbyTypePublic || lobby->type() == k_ELobbyTypeFriendsOnly);
+}
+
+bool Steam_Matchmaking::is_lobby_full(CSteamID id)
+{
+    Lobby *lobby = get_lobby(id);
+    return lobby && lobby->member_limit() && (uint32)lobby->members_size() >= lobby->member_limit();
+}
+
+bool Steam_Matchmaking::is_lobby_locked(CSteamID id)
+{
+    Lobby *lobby = get_lobby(id);
+    return lobby && (lobby->deleted() || !lobby->joinable());
 }
 
 void Steam_Matchmaking::send_lobby_data()

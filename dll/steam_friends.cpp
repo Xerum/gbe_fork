@@ -116,7 +116,16 @@ void Steam_Friends::run_invite_ui()
         peer.can_join = get_friend_rich_presence_silent(id, "connect")[0] || matchmaking->is_lobby_open(lobby);
         peers.push_back(peer);
     }
-    invite_ui::update(peers, my_connect.size() || my_lobby.IsValid());
+
+    // only offer what the game supports at the moment, a connect string works without a lobby
+    auto support = invite_ui::Support::none;
+    if (my_connect.size() && !invite_ui_lobby.IsValid()) support = invite_ui::Support::ready;
+    else if (my_lobby.IsValid()) {
+        if (matchmaking->is_lobby_locked(my_lobby)) support = invite_ui::Support::locked;
+        else if (matchmaking->is_lobby_full(my_lobby)) support = invite_ui::Support::full;
+        else support = invite_ui::Support::ready;
+    }
+    invite_ui::update(peers, support);
 }
 
 
