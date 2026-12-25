@@ -36,6 +36,9 @@ const std::map<std::string, std::string>& settings_host_redirects();
 // custom: [main::host_redirect_log] path, file that gets one line per redirected host name (empty = off)
 const std::string& settings_host_redirect_log();
 
+// custom: [main::invite_ui] enable, small native window for invites while the overlay is off
+bool settings_invite_ui();
+
 // custom: [main::winhttp] ignore_cert_errors, WinHTTP requests of the game accept any server certificate
 bool settings_winhttp_ignore_cert_errors();
 

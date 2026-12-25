@@ -16,6 +16,7 @@
    <http://www.gnu.org/licenses/>.  */
 
 #include "dll/dll.h"
+#include "dll/settings_parser.h" // custom
 #include "dll/steam_utils.h"
 
 
@@ -222,6 +223,7 @@ bool Steam_Utils::IsOverlayEnabled()
     PRINT_DEBUG_ENTRY();
     std::lock_guard<std::recursive_mutex> lock(global_mutex);
     if (overlay->Ready()) return true;
+    else if (settings->disable_overlay && settings_invite_ui()) return true; // custom
     else if (settings->auto_send_any_overlay_invites || settings->overlayAutoSendInvitesCount() > 0) return true;
 
     return false;

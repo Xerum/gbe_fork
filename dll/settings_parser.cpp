@@ -2379,6 +2379,17 @@ const std::string& settings_host_redirect_log()
     return path;
 }
 
+// custom: small native window to send and answer invites, for games which don't work with the overlay
+// replaces auto_send_invite.txt and the automatic accept while the overlay is off
+// [main::invite_ui]
+// enable=1
+bool settings_invite_ui()
+{
+    load_all_config_settings();
+    static const bool enabled = ini.GetBoolValue("main::invite_ui", "enable", false);
+    return enabled;
+}
+
 // custom: let the WinHTTP requests of the game accept any server certificate, for self-made replacements of web services
 // [main::winhttp]
 // ignore_cert_errors=1

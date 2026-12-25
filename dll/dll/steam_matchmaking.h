@@ -124,6 +124,9 @@ public ISteamMatchmaking
     static void steam_matchmaking_run_every_runcb(void *object);
 
 public:
+    // custom: a lobby others may join without an invite
+    bool is_lobby_open(CSteamID id);
+
     Steam_Matchmaking(class Settings *settings, class Local_Storage *local_storage, class Networking *network, class SteamCallResults *callback_results, class SteamCallBacks *callbacks, class RunEveryRunCB *run_every_runcb);
     ~Steam_Matchmaking();
 

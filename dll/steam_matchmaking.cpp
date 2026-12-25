@@ -55,6 +55,14 @@ Lobby* Steam_Matchmaking::get_lobby(CSteamID id)
     return &(*lobby);
 }
 
+// custom: used by the invite window
+bool Steam_Matchmaking::is_lobby_open(CSteamID id)
+{
+    Lobby *lobby = get_lobby(id);
+    return lobby && !lobby->deleted() && lobby->joinable()
+        && (lobby->type() == k_ELobbyTypePublic || lobby->type() == k_ELobbyTypeFriendsOnly);
+}
+
 void Steam_Matchmaking::send_lobby_data()
 {
     if (lobbies.size()) {

@@ -17,8 +17,107 @@
 
 #include "dll/steam_friends.h"
 #include "dll/dll.h"
+#include "dll/settings_parser.h" // custom
+#include "dll/invite_ui.h" // custom
 
 #define SEND_FRIEND_RATE 4.0
+#define INVITE_UI_UPDATE_RATE 0.25 // custom
+
+// custom: what the game passed to its invite dialog, used until the window gets closed
+static CSteamID invite_ui_lobby{};
+static std::string invite_ui_connect{};
+
+bool Steam_Friends::use_invite_ui()
+{
+    return settings->disable_overlay && settings_invite_ui();
+}
+
+// custom: send the state of the friends to the invite window and handle the buttons clicked there
+void Steam_Friends::run_invite_ui()
+{
+    if (!use_invite_ui()) return;
+    invite_ui::start(settings->overlay_toggle_keys, std::string(settings->get_language()) == "german");
+
+    const std::string my_connect = invite_ui_connect.size()
+        ? invite_ui_connect
+        : std::string(get_friend_rich_presence_silent(settings->get_local_steam_id(), "connect"));
+    const CSteamID my_lobby = invite_ui_lobby.IsValid() ? invite_ui_lobby : settings->get_lobby();
+    Steam_Matchmaking *matchmaking = get_steam_client()->steam_matchmaking;
+
+    for (invite_ui::Action action{}; invite_ui::poll(action);) {
+        const CSteamID friend_id((uint64)action.friend_id);
+        CSteamID join_lobby{};
+        std::string join_connect{};
+
+        switch (action.kind) {
+        case invite_ui::Kind::opened:
+        case invite_ui::Kind::closed: {
+            const bool open = action.kind == invite_ui::Kind::opened;
+            if (!open) {
+                invite_ui_lobby = CSteamID();
+                invite_ui_connect.clear();
+            }
+            GameOverlayActivated_t data{};
+            data.m_bActive = open;
+            data.m_bUserInitiated = true;
+            data.m_nAppID = settings->get_local_game_id().AppID();
+            data.m_dwOverlayPID = 123;
+            callbacks->addCBResult(data.k_iCallback, &data, sizeof(data));
+        }
+        break;
+
+        case invite_ui::Kind::invite:
+            // a lobby passed by the game is more specific than the rich presence
+            if (my_connect.size() && !invite_ui_lobby.IsValid()) InviteUserToGame(friend_id, my_connect.c_str());
+            else if (my_lobby.IsValid()) matchmaking->InviteUserToLobby(my_lobby, friend_id);
+        break;
+
+        case invite_ui::Kind::join: {
+            Friend *f = find_friend(friend_id);
+            if (!f) break;
+            join_connect = get_friend_rich_presence_silent(friend_id, "connect");
+            if (matchmaking->is_lobby_open((uint64)f->lobby_id())) join_lobby = CSteamID((uint64)f->lobby_id());
+        }
+        break;
+
+        case invite_ui::Kind::accept:
+            join_connect = action.connect;
+            if (action.lobby_id) join_lobby = CSteamID((uint64)action.lobby_id);
+        break;
+        }
+
+        if (join_connect.size()) {
+            GameRichPresenceJoinRequested_t data{};
+            data.m_steamIDFriend = friend_id;
+            strncpy(data.m_rgchConnect, join_connect.c_str(), k_cchMaxRichPresenceValueLength - 1);
+            callbacks->addCBResult(data.k_iCallback, &data, sizeof(data));
+        }
+        if (join_lobby.IsValid()) {
+            GameLobbyJoinRequested_t data{};
+            data.m_steamIDLobby = join_lobby;
+            data.m_steamIDFriend = friend_id;
+            callbacks->addCBResult(data.k_iCallback, &data, sizeof(data));
+        }
+    }
+
+    static std::chrono::high_resolution_clock::time_point last_update{};
+    if (!check_timedout(last_update, INVITE_UI_UPDATE_RATE)) return;
+    last_update = std::chrono::high_resolution_clock::now();
+
+    std::vector<invite_ui::Peer> peers{};
+    for (auto &fr : friends) {
+        if (!is_appid_compatible(&fr)) continue;
+        const CSteamID id((uint64)fr.id());
+        const CSteamID lobby((uint64)fr.lobby_id());
+        invite_ui::Peer peer{};
+        peer.id = (uint64)fr.id();
+        peer.name = fr.name();
+        peer.together = lobby.IsValid() && (lobby == my_lobby || lobby == settings->get_lobby());
+        peer.can_join = get_friend_rich_presence_silent(id, "connect")[0] || matchmaking->is_lobby_open(lobby);
+        peers.push_back(peer);
+    }
+    invite_ui::update(peers, my_connect.size() || my_lobby.IsValid());
+}
 
 
 Friend* Steam_Friends::find_friend(CSteamID id)
@@ -800,6 +899,8 @@ void Steam_Friends::ActivateGameOverlay( const char *pchDialog )
         } else if (settings->get_lobby().IsValid()) {
             ActivateGameOverlayInviteDialog(settings->get_lobby());
         }
+    } else if (use_invite_ui()) { // custom
+        if (common_helpers::str_cmp_insensitive(pchDialog, "Friends") || common_helpers::str_cmp_insensitive(pchDialog, "Players")) invite_ui::open_panel();
     } else {
         overlay->OpenOverlay(pchDialog);
     }
@@ -867,6 +968,14 @@ void Steam_Friends::ActivateGameOverlayInviteDialog( CSteamID steamIDLobby )
 {
     PRINT_DEBUG_ENTRY();
     std::lock_guard<std::recursive_mutex> lock(global_mutex);
+
+    // custom: let the user pick instead of inviting everyone
+    if (use_invite_ui()) {
+        invite_ui_lobby = steamIDLobby;
+        invite_ui_connect.clear();
+        invite_ui::open_panel();
+        return;
+    }
 
     // Invite all friends playing the same game
     for (auto &fr : friends) {
@@ -1391,6 +1500,14 @@ void Steam_Friends::ActivateGameOverlayInviteDialogConnectString( const char *pc
     PRINT_DEBUG_ENTRY();
     std::lock_guard<std::recursive_mutex> lock(global_mutex);
 
+    // custom: let the user pick instead of inviting everyone
+    if (use_invite_ui()) {
+        invite_ui_lobby = CSteamID();
+        invite_ui_connect = pchConnectString ? pchConnectString : "";
+        invite_ui::open_panel();
+        return;
+    }
+
     // Invite all friends playing the same game
     for (auto &fr : friends) {
         if (settings->hasOverlayAutoSendToFriend(fr.id()) && is_appid_compatible(&fr) && fr.lobby_id() != settings->get_lobby().ConvertToUint64()) {
@@ -1440,6 +1557,7 @@ uint32 Steam_Friends::GetProfileItemPropertyUint( CSteamID steamID, ECommunityPr
 void Steam_Friends::RunCallbacks()
 {
 	// PRINT_DEBUG_ENTRY();
+    run_invite_ui(); // custom
     if (settings->get_lobby() != lobby_id) {
         lobby_id = settings->get_lobby();
         resend_friend_data();
@@ -1541,6 +1659,10 @@ void Steam_Friends::Callback(Common_Message *msg)
                     // Then we will handle it !
                     overlay->SetLobbyInvite(*find_friend(static_cast<uint64>(msg->source_id())), msg->friend_messages().lobby_id());
                 }
+                else if (use_invite_ui() && !settings->hasOverlayAutoAcceptInviteFromFriend(msg->source_id())) // custom
+                {
+                    invite_ui::add_request((uint64)f->id(), f->name(), msg->friend_messages().lobby_id(), "");
+                }
                 else
                 {
                     GameLobbyJoinRequested_t data;
@@ -1558,6 +1680,11 @@ void Steam_Friends::Callback(Common_Message *msg)
             {
                 // Then we will handle it !
                 overlay->SetRichInvite(*find_friend(static_cast<uint64>(msg->source_id())), msg->friend_messages().connect_str().c_str());
+            }
+            else if (use_invite_ui() && !settings->hasOverlayAutoAcceptInviteFromFriend(msg->source_id())) // custom
+            {
+                Friend *f = find_friend((uint64)msg->source_id());
+                invite_ui::add_request((uint64)msg->source_id(), f ? f->name() : std::string("?"), 0, msg->friend_messages().connect_str());
             }
             else
             {

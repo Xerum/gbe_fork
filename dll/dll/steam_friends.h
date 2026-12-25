@@ -74,6 +74,11 @@ public ISteamFriends
 
     bool is_appid_compatible(Friend *f);
 
+    // custom: [main::invite_ui]
+    bool use_invite_ui();
+    void run_invite_ui();
+
+
     struct Avatar_Numbers add_friend_avatars(CSteamID id);
 
     static bool ok_friend_flags(int iFriendFlags);
