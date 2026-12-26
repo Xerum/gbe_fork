@@ -2476,21 +2476,13 @@ const std::vector<std::pair<std::string, std::string>>& settings_il2cpp_redirect
     return redirects;
 }
 
-// custom: in-memory byte patch of a loaded module (the game exe by default), e.g. to disable a token/signature check
-// [main::exe_patch]
-// conan_fls_token = 41 83 FE 01 0F 94 C0 => B0 01 90 90 90 90 90
-// other_game      = SomeGame.dll| 74 ?? => EB ??   (?? in find = wildcard, ?? in replace = keep original byte)
-const std::vector<Exe_Patch>& settings_exe_patches()
+// custom: parses the byte patches of one ini section, see settings_exe_patches() and settings_mono_patches()
+static std::vector<Exe_Patch> parse_byte_patches(const char *section)
 {
-    static std::vector<Exe_Patch> patches{};
-    static bool parsed = false;
-
-    load_all_config_settings();
-    if (parsed) return patches;
-    parsed = true;
+    std::vector<Exe_Patch> patches{};
 
     std::list<CSimpleIniA::Entry> names{};
-    if (!ini.GetAllKeys("main::exe_patch", names) || names.empty()) return patches;
+    if (!ini.GetAllKeys(section, names) || names.empty()) return patches;
 
     auto parse_bytes = [](const std::string &s, std::vector<int> &out) -> bool {
         std::string tok;
@@ -2518,7 +2510,7 @@ const std::vector<Exe_Patch>& settings_exe_patches()
     };
 
     for (const auto &name : names) {
-        auto val_ptr = ini.GetValue("main::exe_patch", name.pItem);
+        auto val_ptr = ini.GetValue(section, name.pItem);
         if (!val_ptr || !val_ptr[0]) continue;
 
         std::string val(val_ptr);
@@ -2551,6 +2543,27 @@ const std::vector<Exe_Patch>& settings_exe_patches()
         patches.push_back(std::move(patch));
     }
 
+    return patches;
+}
+
+// custom: in-memory byte patch of a loaded module (the game exe by default), e.g. to disable a token/signature check
+// [main::exe_patch]
+// conan_fls_token = 41 83 FE 01 0F 94 C0 => B0 01 90 90 90 90 90
+// other_game      = SomeGame.dll| 74 ?? => EB ??   (?? in find = wildcard, ?? in replace = keep original byte)
+const std::vector<Exe_Patch>& settings_exe_patches()
+{
+    load_all_config_settings();
+    static const std::vector<Exe_Patch> patches = parse_byte_patches("main::exe_patch");
+    return patches;
+}
+
+// custom: in-memory byte patch of managed assemblies in Unity (mono) games, applied while mono opens them
+// [main::mono_patch]
+// photon_no_wss = Photon.Realtime.dll| 02 18 7D => 02 17 7D   (every match gets replaced)
+const std::vector<Exe_Patch>& settings_mono_patches()
+{
+    load_all_config_settings();
+    static const std::vector<Exe_Patch> patches = parse_byte_patches("main::mono_patch");
     return patches;
 }
 

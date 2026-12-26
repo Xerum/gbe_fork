@@ -1212,6 +1212,65 @@ static void hook_il2cpp_init(HMODULE game_assembly)
     PRINT_DEBUG("hooking il2cpp_init for playfab, result %li", res);
 }
 
+// custom: in-memory byte patches of managed assemblies from [main::mono_patch] (see settings_mono_patches())
+// Unity reads each assembly itself and hands the bytes to mono, so they can be changed right before mono parses them,
+// the files of the game stay untouched
+static void* (__cdecl *Real_mono_image_open_from_data_with_name)(char *data, uint32_t data_len, int need_copy, void *status, int refonly, const char *name) = nullptr;
+
+static void* __cdecl Mine_mono_image_open_from_data_with_name(char *data, uint32_t data_len, int need_copy, void *status, int refonly, const char *name)
+{
+    if (!data || !data_len || !name) {
+        return Real_mono_image_open_from_data_with_name(data, data_len, need_copy, status, refonly, name);
+    }
+
+    std::string_view path(name);
+    auto sep = path.find_last_of("\\/");
+    auto file_name = common_helpers::to_lower(std::string(sep == std::string_view::npos ? path : path.substr(sep + 1)));
+
+    std::vector<char> patched{};
+    for (const auto &p : settings_mono_patches()) {
+        const size_t n = p.find.size();
+        if (p.module != file_name || n > data_len) continue;
+        if (patched.empty()) patched.assign(data, data + data_len);
+
+        [[maybe_unused]] size_t hits = 0;
+        for (size_t i = 0; i + n <= patched.size(); ++i) {
+            bool match = true;
+            for (size_t j = 0; j < n && match; ++j) {
+                match = p.find[j] < 0 || static_cast<uint8_t>(patched[i + j]) == static_cast<uint8_t>(p.find[j]);
+            }
+            if (!match) continue;
+
+            for (size_t j = 0; j < n; ++j) {
+                if (p.replace[j] >= 0) patched[i + j] = static_cast<char>(p.replace[j]);
+            }
+            ++hits;
+            i += n - 1;
+        }
+        PRINT_DEBUG("mono_patch '%s': %zu match(es) in '%s'", p.label.c_str(), hits, name);
+    }
+
+    if (patched.empty()) {
+        return Real_mono_image_open_from_data_with_name(data, data_len, need_copy, status, refonly, name);
+    }
+    // need_copy: mono must not keep a pointer to the local buffer
+    return Real_mono_image_open_from_data_with_name(patched.data(), data_len, 1, status, refonly, name);
+}
+
+static void hook_mono(HMODULE mono)
+{
+    if (Real_mono_image_open_from_data_with_name) return;
+
+    Real_mono_image_open_from_data_with_name = (decltype(Real_mono_image_open_from_data_with_name))GetProcAddress(mono, "mono_image_open_from_data_with_name");
+    if (!Real_mono_image_open_from_data_with_name) return;
+
+    DetourTransactionBegin();
+    DetourUpdateThread( GetCurrentThread() );
+    DetourAttach( reinterpret_cast<PVOID*>(&Real_mono_image_open_from_data_with_name), reinterpret_cast<PVOID>(Mine_mono_image_open_from_data_with_name) );
+    [[maybe_unused]] LONG res = DetourTransactionCommit();
+    PRINT_DEBUG("hooking mono for assembly patches, result %li", res);
+}
+
 // custom: load the replacement for dlls listed in [main::dll_redirect] (see settings_dll_redirects()),
 // no matter whether the game loads them by name or by full path (UE loads EOSSDK by full path)
 HMODULE (WINAPI *Real_LoadLibraryExW)(LPCWSTR lpLibFileName, HANDLE hFile, DWORD dwFlags) = nullptr;
@@ -1234,6 +1293,13 @@ static HMODULE WINAPI Mine_LoadLibraryExW(LPCWSTR lpLibFileName, HANDLE hFile, D
         if (name == L"gameassembly.dll" && il2cpp_hooks_wanted()) {
             HMODULE module = Real_LoadLibraryExW(lpLibFileName, hFile, dwFlags);
             if (module) hook_il2cpp_init(module);
+            return module;
+        }
+
+        // custom: see Mine_mono_image_open_from_data_with_name()
+        if (name.rfind(L"mono", 0) == 0 && !settings_mono_patches().empty()) {
+            HMODULE module = Real_LoadLibraryExW(lpLibFileName, hFile, dwFlags);
+            if (module) hook_mono(module);
             return module;
         }
     }
@@ -1314,7 +1380,7 @@ BOOL WINAPI DllMain( HINSTANCE, DWORD dwReason, LPVOID )
                 attach_winhttp_hooks();
             }
             // custom: see Mine_LoadLibraryExW()
-            if (!settings_dll_redirects().empty() || il2cpp_hooks_wanted() || winhttp_late_hooks_wanted()) {
+            if (!settings_dll_redirects().empty() || il2cpp_hooks_wanted() || winhttp_late_hooks_wanted() || !settings_mono_patches().empty()) {
                 HMODULE kernelbase = GetModuleHandleW(L"kernelbase.dll");
                 Real_LoadLibraryExW = (decltype(Real_LoadLibraryExW))GetProcAddress(kernelbase ? kernelbase : GetModuleHandleW(L"kernel32.dll"), "LoadLibraryExW");
                 if (Real_LoadLibraryExW) {

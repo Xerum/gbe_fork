@@ -66,6 +66,10 @@ struct Exe_Patch {
 };
 const std::vector<Exe_Patch>& settings_exe_patches();
 
+// custom: [main::mono_patch] same syntax as [main::exe_patch], but for managed assemblies of Unity (mono) games, patched in
+// memory while mono opens them. the "Assembly.dll|" prefix is required, every match of the pattern gets replaced
+const std::vector<Exe_Patch>& settings_mono_patches();
+
 enum class SettingsItf {
    CLIENT,
    GAMESERVER_STATS,
